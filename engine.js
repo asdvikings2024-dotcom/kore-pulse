@@ -21,12 +21,13 @@ class DeckCore {
     this.g = { v: 1, m: 1, b: 1, k: 1, h: 1 }; this.gs = { v: 1, m: 1, b: 1, k: 1, h: 1 }; this.tap = false; this.ig = false; this.igg = 1; this.mute = false; this.mg = 1;
     this.S = null; this.ok = null; this.sm = 0; this.f1 = this.f2 = this.f3 = 0; this.kl = [0, 0, 0, 0];
     this.k1 = 1 - Math.exp(-2 * Math.PI * 190 / sr); this.k2 = 1 - Math.exp(-2 * Math.PI * 8000 / sr); this.k3 = 1 - Math.exp(-2 * Math.PI * 160 / sr);
+    this.jb = []; this.pt = []; // lavori a piccoli passi e battute incollate da altri brani
     this.semi = 1; this.pr = 1; this.sli = this.bgr = 0; this.so = 0; this.slip = false; this.sl = 0; this.dir = 1; this.stopK = .0012; this.o1 = new Float64Array(8); this.o2 = new Float64Array(8);
   }
   msg(m) {
     switch (m.t) {
       case 'load': this.tail = m.x && this.L && Math.abs(this.v) > .05 ? { L: this.L, R: this.R, p: this.rb + this.so, v: this.wasKey ? this.pr : this.v, n: m.x, k: 0, a: this.gg * this.mg } : null; /* il brano di prima sfuma mentre entra il nuovo */ this.L = m.L; this.R = m.R; this.len = m.L.length; this.pos = this.rb = m.pos || 0; this.v = 0; this.fade = 0;
-        this.playing = false; this.scr = false; this.lp.on = false; this.S = this.ok = null; this.slip = false; this.dir = 1; this.mute = false; break;
+        this.playing = false; this.scr = false; this.lp.on = false; this.S = this.ok = null; this.jb = []; this.pt = []; this.slip = false; this.dir = 1; this.mute = false; break;
       case 'play': if (m.on && !this.playing && !this.scr) this.v = this.rate; this.playing = m.on; this.stopK = m.k || .0012; if (m.v != null) this.v = m.v; break;
       case 'rate': this.rate = m.v; break;
       case 'bend': this.bend = m.v; break;
@@ -36,8 +37,10 @@ class DeckCore {
       case 'scratch': this.scr = m.on; if (m.on) this.tgt = this.pos; break;
       case 'move': this.tgt = Math.max(0, Math.min(this.len - 1, this.tgt + m.d)); break;
       case 'stem': this.g = m.g; this.tap = m.tap; this.ig = m.ig; break;
-      case 'block': if (!this.L) break; if (!this.S) { this.S = [0, 1, 2, 3, 4, 5].map(() => new Int16Array(this.len)); this.ok = new Uint8Array(Math.ceil(this.len / BLK)); }
-        m.s.forEach((x, i) => { const o = m.b * BLK; this.S[i].set(o + BLK > this.len ? x.subarray(0, this.len - o) : x, o); }); if (this.ok[m.b] && (this.rb / BLK | 0) === m.b) this.sm = 0; /* cambio di qualità senza scatti */ this.ok[m.b] = 1; break;
+      case 'block': if (this.L) { if (this.jb.length || this.pt.length) this.jb.push({ k: 'bl', m }); else this.block(m); } break;
+      case 'patch': if (this.L) this.jb.push({ k: 'ap', P: { ...m, n: Math.min(m.L.length, this.len - m.at) } }); break;
+      case 'unpatch': this.jb.push({ k: 'un', id: m.id }); break;
+      case 'grab': this.jb.push({ k: 'gr', m }); break;
       case 'slip': if (m.on && !this.slip) { this.slip = true; this.sl = this.pos; } else if (!m.on && this.slip) { this.slip = false; this.jump(this.sl); } break;
       case 'semi': this.semi = 2 ** (m.v / 12); break;
       case 'fx': this.sli = m.sli; this.bgr = m.bgr; break;
@@ -47,6 +50,24 @@ class DeckCore {
       case 'loop': this.lp = { on: m.on, a: m.a, b: m.b };
         if (m.on && m.fold && this.pos >= m.b) this.jump(m.a + (this.pos - m.a) % (m.b - m.a)); break;
     }
+  }
+  block(m) {
+    if (!this.S) { this.S = [0, 1, 2, 3, 4, 5].map(() => new Int16Array(this.len)); this.ok = new Uint8Array(Math.ceil(this.len / BLK)); }
+    m.s.forEach((x, i) => { const o = m.b * BLK; this.S[i].set(o + BLK > this.len ? x.subarray(0, this.len - o) : x, o); }); if (this.ok[m.b] && (this.rb / BLK | 0) === m.b) this.sm = 0; /* cambio di qualità senza scatti */ this.ok[m.b] = 1;
+  }
+  work(n) { // incolla, toglie e legge un po' alla volta, così l'audio non salta. I lavori restano in ordine
+    while (n > 0 && this.jb.length) {
+      const j = this.jb[0];
+      if (j.k === 'bl') { this.jb.shift(); this.block(j.m); const a = j.m.b * BLK, b = Math.min(this.len, a + BLK), l = this.pt.filter(P => P.at < b && P.at + P.n > a).map(P => ({ k: 'as', P, a: Math.max(a, P.at), b: Math.min(b, P.at + P.n) })); this.jb.unshift(...l); n -= 40000; continue; }
+      if (j.k === 'gr') { this.jb.shift(); const { a, n: c, id } = j.m, b = Math.min(this.len, a + c); let ok = !!this.S; if (ok) for (let q = a / BLK | 0; q * BLK < b; q++) if (!this.ok[q]) ok = false; this.post({ t: 'grab', id, L: this.L.slice(a, b), R: this.R.slice(a, b), S: ok ? this.S.map(x => x.slice(a, b)) : null, ok }); n -= 20000; continue; }
+      if (j.k === 'un') { this.jb.shift(); const i = this.pt.findIndex(P => P.id === j.id); if (i < 0) continue; const l = this.pt.splice(i); this.jb.unshift(...[...l].reverse().map(P => ({ k: 'rv', P })), ...l.slice(1).map(P => ({ k: 'ap', P }))); continue; }
+      const P = j.P; if (j.a == null) { j.a = P.at; j.b = P.at + P.n; } const e = Math.min(j.b, j.a + n); this.seg(P, j.a, e, j.k); n -= e - j.a; j.a = e; if (e >= j.b) { this.jb.shift(); if (j.k === 'ap') this.pt.push(P); }
+    }
+  }
+  seg(P, a, b, k) { // un tratto: ap incolla, as solo gli stem, rv rimette l'originale
+    const F = 220, at = P.at, N = P.n, w = i => Math.min(1, (i + 1) / F, (N - i) / F), z = P.add; P.o ||= [new Float32Array(N), new Float32Array(N)]; if (this.S) P.oS ||= [0, 1, 2, 3, 4, 5].map(() => new Int16Array(N));
+    if (k !== 'as') for (let c = 0; c < 2; c++) { const x = c ? this.R : this.L, o = P.o[c], y = c ? P.R : P.L; if (c && this.R === this.L) break; for (let i = a; i < b; i++) { const q = i - at; if (k === 'rv') x[i] = o[q]; else { const f = w(q); o[q] = x[i]; x[i] = x[i] * (z ? 1 : 1 - f) + y[q] * f; } } }
+    if (this.S) for (let c = 0; c < 6; c++) { const x = this.S[c], o = P.oS[c], y = P.S?.[c]; for (let i = a; i < b; i++) { const q = i - at; if (k === 'rv') x[i] = o[q]; else { const f = w(q); o[q] = x[i]; const v = x[i] * (z ? 1 : 1 - f) + (y ? y[q] * f : 0); x[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; } } }
   }
   ghost(v, n = 300, c = 1) { this.ra = this.rb + this.so; this.rv = v; this.fade = this.fl = n; this.fc = c; }
   jump(p) {
@@ -72,6 +93,7 @@ class DeckCore {
   }
   render(oL, oR, n, vL, vR) {
     if (!this.L) { oL.fill(0); oR.fill(0); if (vL) { vL.fill(0); vR.fill(0); } return; }
+    if (this.jb.length) this.work(this.v ? 2048 : 32768);
     const len = this.len, o = this.o1, gh = this.o2, t = this.g, u = this.gs, K = this.kl;
     for (let i = 0; i < n; i++) {
       if (this.scr) {
