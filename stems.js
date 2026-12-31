@@ -25,12 +25,13 @@ function hqNet(buf, NF) { // NF numeri reali, poi i pesi a 8 bit, nell'ordine de
 }
 const PACE = { ms: 10, hold: false, at: {} };
 const breath = async (y, ms = PACE.ms) => { const z = tf.tidy(() => y.slice(y.shape.map(() => 0), y.shape.map(() => 1))); await z.data(); z.dispose(); await new Promise(r => setTimeout(r, ms)); for (let i = 0; PACE.hold && y.shape[3] > 2 && i < 600; i++) await new Promise(r => setTimeout(r, 250)); }; // lascia respirare la scheda grafica, che disegna anche la pagina
+const rest = async y => { const t0 = performance.now(), z = tf.tidy(() => y.slice(y.shape.map(() => 0), y.shape.map(() => 1))); await z.data(); z.dispose(); const n = performance.now(), dt = n - Math.max(t0, rest.t || 0); await new Promise(r => setTimeout(r, Math.max(4, Math.min(1500, dt * (PACE.ms > 100 ? 2.5 : PACE.ms > 20 ? 1 : .3))))); rest.t = performance.now(); };
 async function hqRun(N, x) { // x: [1, tempo, frequenza, 4]. Un livello alla volta, liberando la memoria
   const cv = (y, w, s = 1) => tf.conv2d(y, w.k, s, s === 1 ? 'same' : 'valid').add(w.b), nb = (y, n) => y.mul(n.s).add(n.o);
   const lin = (y, m, n) => { const [, t, fr, c] = y.shape; return nb(y.transpose([0, 1, 3, 2]).reshape([t * c, fr]).matMul(m).reshape([1, t, c, m.shape[1]]).transpose([0, 1, 3, 2]), n).relu(); };
-  const st = (y, f) => { const z = tf.tidy(() => f(y)); y.dispose(); return z; }, block = (y, w) => { for (const h of w.h) y = st(y, a => cv(a, h).relu()); return st(y, a => a.add(lin(lin(a, w.a, w.n1), w.b, w.n2))); };
-  let y = st(x, a => cv(a, N.first).relu()); const sk = []; for (let i = 0; i < 5; i++) { y = block(y, N.enc[i]); sk.push(y); await breath(y); y = tf.tidy(() => cv(y, N.ds[i], 2).relu()); } y = block(y, N.mid);
-  for (let i = 0; i < 5; i++) { const k = sk.pop(); y = st(y, a => nb(tf.conv2dTranspose(a, N.us[i].k, [1, a.shape[1] * 2, a.shape[2] * 2, N.us[i].o], 2, 'valid').add(N.us[i].b), N.un[i]).relu().mul(k)); k.dispose(); y = block(y, N.dec[i]); await breath(y); }
+  const st = (y, f) => { const z = tf.tidy(() => f(y)); y.dispose(); return z; }, block = async (y, w) => { for (const h of w.h) { y = st(y, a => cv(a, h).relu()); await rest(y); } return st(y, a => a.add(lin(lin(a, w.a, w.n1), w.b, w.n2))); };
+  let y = st(x, a => cv(a, N.first).relu()); const sk = []; for (let i = 0; i < 5; i++) { y = await block(y, N.enc[i]); sk.push(y); await breath(y); y = tf.tidy(() => cv(y, N.ds[i], 2).relu()); } y = await block(y, N.mid);
+  for (let i = 0; i < 5; i++) { const k = sk.pop(); y = st(y, a => nb(tf.conv2dTranspose(a, N.us[i].k, [1, a.shape[1] * 2, a.shape[2] * 2, N.us[i].o], 2, 'valid').add(N.us[i].b), N.un[i]).relu().mul(k)); k.dispose(); y = await block(y, N.dec[i]); await breath(y); }
   y = st(y, a => cv(a, N.last)); const d = await y.data(); y.dispose(); return d;
 }
 const hqFFT = {};
@@ -80,12 +81,13 @@ function stemEngine(post) {
     const ker = (s, ax) => { const no = s[ax], sc = v(no), n = s[0] * s[1] * s[2] * s[3], d = new Float32Array(n), last = s[3]; for (let i = 0; i < n; i++) d[i] = Q[q + i] * sc[ax === 3 ? i % last : (i / last | 0) % no]; q += n; return tf.tensor4d(d, s); };
     return { c: conv.map(s => ({ k: ker(s, 3), b: t1(s[3]) })), d: deco.map(s => ({ k: ker(s, 2), b: t1(s[2]), o: s[2] })), n: norm.map(n => ({ s: t1(n), o: t1(n) })) };
   }
-  const unet = (w, x) => tf.tidy(() => {
-    const bn = (i, y) => y.mul(w.n[i].s).add(w.n[i].o), up = (i, y) => tf.conv2dTranspose(y, w.d[i].k, [1, y.shape[1] * 2, y.shape[2] * 2, w.d[i].o], 2, 'same').add(w.d[i].b).elu(), c = [];
-    let y = x; for (let i = 0; i < 6; i++) { const z = tf.conv2d(y, w.c[i].k, 2, 'same').add(w.c[i].b); c.push(z); y = bn(i, z).elu(); }
-    y = bn(6, up(0, c[5])); for (let i = 1; i < 6; i++) y = bn(6 + i, up(i, tf.concat([c[5 - i], y], 3)));
-    return tf.conv2d(y, w.c[6].k, 1, 'same', 'NHWC', 2).add(w.c[6].b).sigmoid().mul(x);
-  });
+  const unet = async (w, x) => {
+    const bn = (i, y) => y.mul(w.n[i].s).add(w.n[i].o), up = (i, y) => tf.conv2dTranspose(y, w.d[i].k, [1, y.shape[1] * 2, y.shape[2] * 2, w.d[i].o], 2, 'same').add(w.d[i].b).elu(), c = [], go = async f => { const y = tf.tidy(f); await rest(y); return y; };
+    let y = x; const next = async f => { const z = await go(f); if (y !== x) y.dispose(); y = z; };
+    for (let i = 0; i < 6; i++) { c.push(await go(() => tf.conv2d(y, w.c[i].k, 2, 'same').add(w.c[i].b))); await next(() => bn(i, c[i]).elu()); }
+    await next(() => bn(6, up(0, c[5]))); c[5].dispose(); for (let i = 1; i < 6; i++) { await next(() => bn(6 + i, up(i, tf.concat([c[5 - i], y], 3)))); c[5 - i].dispose(); }
+    await next(() => tf.conv2d(y, w.c[6].k, 1, 'same', 'NHWC', 2).add(w.c[6].b).sigmoid().mul(x).square()); return y;
+  };
 
   /* FFT complessa da 4096: sinistro nella parte reale, destro in quella immaginaria */
   const co = new Float32Array(WIN / 2), si = new Float32Array(WIN / 2), rev = new Uint16Array(WIN), win = new Float32Array(WIN);
@@ -103,7 +105,7 @@ function stemEngine(post) {
       for (let i = Math.max(0, -s), e = Math.min(WIN, n - s); i < e; i++) { re[i] = L[s + i] * win[i]; im[i] = R[s + i] * win[i]; } fft(re, im);
       for (let k = 0; k < 1024; k++) { const m = (WIN - k) % WIN, a = re[k], c = im[k], d = re[m], g = im[m], o = (f * 1024 + k) * 2; mag[o] = Math.hypot(a + d, c - g) / 2; mag[o + 1] = Math.hypot(c + g, d - a) / 2; }
     }
-    const x = tf.tensor4d(mag, [1, T, 1024, 2]), e = []; for (const w of nets) { const y = tf.tidy(() => unet(w, x).square()); e.push(y); await breath(y, 8); }
+    const x = tf.tensor4d(mag, [1, T, 1024, 2]), e = []; for (const w of nets) e.push(await unet(w, x));
     const res = tf.tidy(() => { const sum = tf.addN(e).add(1e-10); return tf.stack(e.slice(0, 3).map(y => y.add(2.5e-11).div(sum).slice([0, MARG, 0, 0], [1, KEEP + 3, 1024, 2]).reshape([KEEP + 3, 1024, 2]))); });
     const M = await res.data(); res.dispose(); x.dispose(); e.forEach(y => y.dispose()); const out = [];
     for (let s = 0; s < 3; s++) {
@@ -127,7 +129,7 @@ function stemEngine(post) {
     try {
       while (jobs.size) { const all = [...jobs], dk = all.filter(([d]) => d !== 'prep'), quick = dk.filter(([, j]) => !j.up), first = quick.length ? quick : dk; for (const [d, j] of first.length ? first : all) { /* i deck passano sempre davanti ai brani in preparazione */
         if (jobs.get(d) !== j) continue; let hiq = false; const n = Math.ceil(j.L.length / BLOCK); let b = j.from; { const p = PACE.at[d]; if (j.up && p != null) b = Math.min(n - 1, Math.floor((p + 3e5) / BLOCK)); } for (let k = 0; k < n && j.set.has(b); k++) b = (b + 1) % n; let s = null; // prima i blocchi che stanno per suonare
-        if ((j.hq === true || j.up) && !hqBad) try { hqn ||= await loadHQ(); const t0 = performance.now(); s = []; for (const { nf, N } of hqn) { s.push(...await hqStem(N, nf, j.L, j.R, b)); if (jobs.get(d) !== j || j.up && [...jobs].some(([k, x]) => k !== 'prep' && !x.up) || d === 'prep' && [...jobs.keys()].some(k => k !== 'prep')) { s = null; break; } } if (j.up && s && !PACE.hold && performance.now() - t0 > 9e4) hqBad = true; hiq = !!s; } catch (e) { if (String(e?.message) === 'gpu') throw e; hqBad = true; s = null; hqn = null; try { tf.disposeVariables(); } catch { } if (!j.up) post({ t: 'lowq' }); }
+        if ((j.hq === true || j.up) && !hqBad) try { hqn ||= await loadHQ(); const t0 = performance.now(); s = []; for (const { nf, N } of hqn) { s.push(...await hqStem(N, nf, j.L, j.R, b)); if (jobs.get(d) !== j || j.up && [...jobs].some(([k, x]) => k !== 'prep' && !x.up) || d === 'prep' && [...jobs.keys()].some(k => k !== 'prep')) { s = null; break; } } if (j.up && s && !PACE.hold && performance.now() - t0 > (PACE.ms < 20 ? 9e4 : 4e5)) hqBad = true; hiq = !!s; } catch (e) { if (String(e?.message) === 'gpu') throw e; hqBad = true; s = null; hqn = null; try { tf.disposeVariables(); } catch { } if (!j.up) post({ t: 'lowq' }); }
         if (jobs.get(d) !== j) continue; if (j.up) { if (hqBad) { jobs.delete(d); continue; } if (!s) break; } else if (!s && d === 'prep' && [...jobs.keys()].some(k => k !== 'prep')) break; else if (!s) { nets ||= await (loading ||= load()); s = await block(j.L, j.R, b); } if (jobs.get(d) !== j) continue;
         j.set.add(b); const p = j.set.size / n; post({ t: 'block', d, id: j.id, b, s, p, up: !!j.up, q: hiq }, s.map(x => x.buffer)); if (p >= 1) { if (j.hq === 'auto' && !j.up && !hqBad) { j.up = true; j.set = new Set(); } else jobs.delete(d); } await new Promise(r => setTimeout(r, 60));
       } }
