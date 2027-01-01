@@ -6,9 +6,7 @@ const TFJS = 'tf.min.js';
 const HOP = 1024, WIN = 4096, KEEP = 448, BLOCK = KEEP * HOP, MARG = 30; // un blocco = circa 10 secondi
 
 /* Qualità alta: KUIELab-MDX-Net (Minseok Kim, Woosung Choi, Jaehwa Chung, Daewon Lee, Soonyoung Jung), modelli "A" per voce,
-   batteria e basso, zenodo.org/record/5717356, licenza CC BY 4.0. Modifica: pesi ridotti a 8 bit (hq_*.bin). La melodia è ciò che resta.
-   Voce migliore: UVR-MDX-NET-Voc_FT, di Ultimate Vocal Remover e dei suoi autori (Anjok07, aufr33, Kimberley Jensen),
-   github.com/Anjok07/ultimatevocalremovergui, licenza MIT. Modifica: pesi ridotti a 8 bit (hq_best.bin). */
+   batteria e basso, zenodo.org/record/5717356, licenza CC BY 4.0. Modifica: pesi ridotti a 8 bit (hq_*.bin). La melodia è ciò che resta. */
 const HQ = [['vocals', 6144], ['drums', 4096], ['bass', 16384]], HQT = 192;
 function fftN(n) { // FFT complessa diretta per n = 2^a * 3^b * 5^c
   const r = n % 3 === 0 ? 3 : n % 5 === 0 ? 5 : 1;
@@ -67,25 +65,22 @@ function stemEngine(post) {
 
   // i pesi restano salvati nel browser, così dopo la prima volta non serve internet
   let db = null; const idb = () => db ||= new Promise((ok, no) => { const r = indexedDB.open('kp-net', 1); r.onupgradeneeded = () => r.result.createObjectStore('n'); r.onsuccess = () => ok(r.result); r.onerror = no; });
-  let got = 0, total = 1; const SIZE = 9843328, HQF = 23792, HQS = 7499968, sizeOf = k => typeof k === 'number' ? SIZE : k === 'best' ? 16803344 : HQS;
+  let got = 0, total = 1; const SIZE = 9843328, HQF = 23792, HQS = 7499968, sizeOf = k => typeof k === 'number' ? SIZE : HQS;
   async function bin(k) {
     const SIZE = sizeOf(k);
     try { const o = (await idb()).transaction('n').objectStore('n').get('v1-' + k), b = await new Promise((ok, no) => { o.onsuccess = () => ok(o.result); o.onerror = no; }); if (b?.byteLength === SIZE) { got += SIZE; return b; } } catch { }
     const r = await fetch((typeof k === 'number' ? 'net' : 'hq_') + k + '.bin'); if (!r.ok) throw Error('rete ' + r.status); const rd = r.body.getReader(), parts = []; for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; post({ t: 'net', p: Math.min(1, got / total) }); }
     const b = await new Blob(parts).arrayBuffer(); if (b.byteLength === SIZE) try { (await idb()).transaction('n', 'readwrite').objectStore('n').put(b, 'v1-' + k); } catch { } return b;
   }
-  async function cache(hq) { const l = hq === 'auto' ? [0, 1, 2, 3, 'best', ...HQ.map(x => x[0])] : hq ? ['best', ...HQ.map(x => x[0])] : [0, 1, 2, 3]; got = 0; total = l.reduce((a, k) => a + sizeOf(k), 0); try { for (const k of l) await bin(k); post({ t: 'cached', ok: true }); } catch { post({ t: 'cached', ok: false }); } }
+  async function cache(hq) { const l = hq === 'auto' ? [0, 1, 2, 3, ...HQ.map(x => x[0])] : hq ? HQ.map(x => x[0]) : [0, 1, 2, 3]; got = 0; total = l.reduce((a, k) => a + sizeOf(k), 0); try { for (const k of l) await bin(k); post({ t: 'cached', ok: true }); } catch { post({ t: 'cached', ok: false }); } }
   let hqn = null, hqBad = false;
   let gpuNo = false, gpuOn = false; const useGPU = async () => { // WebGPU usa la scheda grafica molto meglio; prima di fidarsi confronta un conto con il processore
     if (gpuNo || !self.navigator?.gpu || typeof importScripts !== 'function') return false; if (gpuOn) return true;
     try { if (!await navigator.gpu.requestAdapter()) throw 0; if (!tf.findBackendFactory('webgpu')) importScripts('tf-webgpu.min.js'); const go = async b => { if (!await tf.setBackend(b) || tf.getBackend() !== b) throw 0; const y = tf.tidy(() => { const x = tf.tensor4d(Float32Array.from({ length: 512 }, (_, i) => Math.sin(i * 1.7)), [1, 8, 16, 4]), k = tf.tensor4d(Float32Array.from({ length: 144 }, (_, i) => Math.cos(i * 2.3)), [3, 3, 4, 4]), u = tf.tensor4d(Float32Array.from({ length: 64 }, (_, i) => Math.cos(i * 1.1)), [2, 2, 4, 4]), a = tf.conv2d(x, k, 1, 'same').relu(), z = a.transpose([0, 1, 3, 2]).reshape([32, 16]).matMul(tf.tensor2d(Float32Array.from({ length: 128 }, (_, i) => Math.sin(i)), [16, 8])); return tf.concat([tf.conv2dTranspose(a, u, [1, 16, 32, 4], 2, 'valid').reshape([-1]), z.reshape([-1])]); }); const d = await y.data(); y.dispose(); return d; };
       const a = await go('webgpu'), b = await go('cpu'); if (a.length !== b.length || a.some((v, i) => !(Math.abs(v - b[i]) < 1e-2))) throw 0; if (!await tf.setBackend('webgpu')) throw 0; return gpuOn = true; } catch { gpuNo = true; return false; } };
   const gl = async () => { await tf.ready(); if (await useGPU()) return; if (!(await tf.setBackend('webgl').catch(() => false)) || tf.getBackend() !== 'webgl') throw Error('gpu'); };
-  let best = null, bestNo = false, vocMs = 0; // tempo della voce per blocco, senza le pause
   async function hqBlock(d, j, b, stop) {
-    const deck = d !== 'prep', want = !bestNo && (deck ? vocMs > 0 && vocMs < 1000 : vocMs < 6000);
-    if (want && !best) try { got = 0; total = sizeOf('best'); best = hqNet(await bin('best'), 35684, 48, 3072); } catch { bestNo = true; }
-    const [V, D, B] = hqn, t0 = PACE.gpu, big = want && best, v = await hqStem(big ? best : V.N, big ? 7680 : V.nf, j.L, j.R, b, big ? 1.021 : 1.035), w = PACE.gpu - t0; vocMs = big ? w / 3.4 : w; if (stop()) return null;
+    const [V, D, B] = hqn, v = await hqStem(V.N, V.nf, j.L, j.R, b, 1.035); if (stop()) return null;
     const cut = (x, y) => { const o = x.slice(), a = b * BLOCK; for (let i = 0, n = Math.min(BLOCK, x.length - a); i < n; i++) o[a + i] -= y[i] / 16384; return o; }; /* la batteria si trova meglio nella base già senza voce */
     const k = await hqStem(D.N, D.nf, cut(j.L, v[0]), cut(j.R, v[1]), b); if (stop()) return null; const e = await hqStem(B.N, B.nf, j.L, j.R, b, 1.035); return stop() ? null : [...v, ...k, ...e];
   }
@@ -151,7 +146,7 @@ function stemEngine(post) {
         if (jobs.get(d) !== j) continue; if (j.up) { if (hqBad) { jobs.delete(d); post({ t: 'lowq' }); continue; } if (!s) break; } else if (!s && d === 'prep' && [...jobs.keys()].some(k => k !== 'prep')) break; else if (!s) { nets ||= await (loading ||= load()); s = await block(j.L, j.R, b); } if (jobs.get(d) !== j) continue;
         j.set.add(b); const p = j.set.size / n; post({ t: 'block', d, id: j.id, b, s, p, up: !!j.up, q: hiq }, s.map(x => x.buffer)); if (p >= 1) { if (j.hq === 'auto' && !j.up && !hqBad) { j.up = true; j.set = new Set(); } else jobs.delete(d); } await new Promise(r => setTimeout(r, 60));
       } }
-    } catch (e) { if (gpuOn && !gpuNo) { gpuNo = true; gpuOn = false; nets = hqn = best = loading = null; vocMs = 0; running = false; return loop(); } loading = null; jobs.clear(); post({ t: 'fail', why: String(e && e.message || e) }); }
+    } catch (e) { if (gpuOn && !gpuNo) { gpuNo = true; gpuOn = false; nets = hqn = loading = null; running = false; return loop(); } loading = null; jobs.clear(); post({ t: 'fail', why: String(e && e.message || e) }); }
     running = false;
   }
   return m => { if (m.t === 'pace') Object.assign(PACE, { ms: m.ms, hold: m.hold, at: m.at, pri: m.pri || [] }); else if (m.t === 'cache') cache(m.hq); else if (m.t === 'sep') { jobs.set(m.d, { id: m.id, hq: m.hq, L: m.L, R: m.R, from: Math.min(Math.floor(m.at / BLOCK), Math.ceil(m.L.length / BLOCK) - 1), set: new Set(m.done || []), up: !!m.up }); loop(); } else if (m.t === 'stop') jobs.delete(m.d); };
